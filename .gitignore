@@ -1,0 +1,11 @@
+# Virtual environment & Python cache
+.venv/
+__pycache__/
+*.py[cod]
+
+# OS metadata
+.DS_Store
+
+# Local data
+products/
+test_videos/
