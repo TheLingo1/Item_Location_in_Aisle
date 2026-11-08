@@ -72,3 +72,66 @@ def foreground_mask(image: np.ndarray) -> np.ndarray:
     return fg
 
 
+def load_reference(path: str | Path, max_side: int) -> Reference:
+    path = Path(path)
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise FileNotFoundError(f"cannot read image: {path}")
+
+    fg = foreground_mask(image)
+    ys, xs = np.nonzero(fg)
+    if len(xs):
+        x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+        image, fg = image[y0:y1, x0:x1], fg[y0:y1, x0:x1]
+    else:
+        fg = np.ones(image.shape[:2], bool)
+
+    h, w = image.shape[:2]
+    scale = max_side / max(h, w)
+    min_short = round(0.48 * max_side)
+    if min(h, w) * scale < min_short:
+        scale = min(1.35 * max_side / max(h, w), min_short / min(h, w))
+    size = (max(1, round(w * scale)), max(1, round(h * scale)))
+    image = cv2.resize(image, size, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+    mask = cv2.resize(fg.astype(np.uint8) * 255, size, interpolation=cv2.INTER_NEAREST)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * _MASK_ERODE_PX + 1,) * 2)
+    mask = cv2.erode(mask, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    return Reference(path, image, cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), mask)
+
+
+# Camera distance for synthetic views, in units of the reference's longest side.
+_VIEW_DISTANCE = 3.0
+
+
+def jitter_bgr(image: np.ndarray, gain: float, saturation: float) -> np.ndarray:
+    """Scale brightness/contrast gain and saturation of a BGR image (lighting variation)."""
+    if gain == 1.0 and saturation == 1.0:
+        return image
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    hsv[..., 1] = np.clip(hsv[..., 1].astype(np.float32) * saturation, 0, 255).astype(np.uint8)
+    out = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR).astype(np.float32) * gain
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def perspective_view(image: np.ndarray, mask: np.ndarray, yaw_deg: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Render the reference as a pinhole camera sees it turned by yaw_deg about its vertical axis.
+
+    Returns (view image, view mask, homography mapping view pixels back to reference pixels).
+    A planar package under a pinhole camera is exactly a homography, so the four corner
+    correspondences determine the warp.
+    """
+    h, w = image.shape[:2]
+    d = _VIEW_DISTANCE * max(w, h)
+    yaw = np.deg2rad(yaw_deg)
+    ry = np.array([[np.cos(yaw), 0, np.sin(yaw)], [0, 1, 0], [-np.sin(yaw), 0, np.cos(yaw)]])
+    # Corners TL, TR, BR, BL about the reference centre, rotated, then projected (focal = distance).
+    corners = np.array([[-w / 2, -h / 2, 0], [w / 2, -h / 2, 0], [w / 2, h / 2, 0], [-w / 2, h / 2, 0]]) @ ry.T
+    z = d + corners[:, 2]
+    quad = np.stack([d * corners[:, 0] / z, d * corners[:, 1] / z], 1)
+    quad -= quad.min(axis=0)
+    size = (int(np.ceil(quad[:, 0].max())) + 1, int(np.ceil(quad[:, 1].max())) + 1)
+    src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    H = cv2.getPerspectiveTransform(src, quad.astype(np.float32))
+    view = cv2.warpPerspective(image, H, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    view_mask = cv2.warpPerspective(mask, H, size, flags=cv2.INTER_NEAREST)
+    return view, view_mask, np.linalg.inv(H)
