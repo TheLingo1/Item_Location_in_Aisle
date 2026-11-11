@@ -102,3 +102,64 @@ class Features:
         return cached
 
 
+class RatioMatcher:
+    """Brute-force 2-NN matcher with Lowe's ratio test.
+
+    Match frame descriptors (query) against reference descriptors (train), not the
+    other way round: a shelf shows many identical facings of the same product, so a
+    reference feature's two nearest neighbours in the frame are often equally good
+    and the ratio test would reject exactly the matches we want.
+
+    With `bin_deg` set, a frame keypoint is only compared with reference keypoints of
+    similar orientation (within one angle bin of it). Matches rotated beyond that are
+    discarded downstream anyway, and the search shrinks to ~3 of 360/bin_deg bins:
+    4x less work at 30 degrees. The ratio test then compares against the second-best
+    reference feature of similar orientation.
+    """
+
+    def __init__(self, norm: int, ratio: float, max_distance: float, bin_deg: float | None = None):
+        self.norm = norm
+        self.ratio = ratio
+        self.max_distance = max_distance
+        self.bin_deg = bin_deg if bin_deg and bin_deg < 120 else None
+
+    def match(self, query: Features, train: Features) -> tuple[np.ndarray, np.ndarray]:
+        """Return (query_indices, train_indices) of matches that pass the spatially-distinct ratio test."""
+        empty = np.empty(0, np.int32)
+        if len(query) == 0 or len(train) < 2:
+            return empty, empty
+        if self.bin_deg is None:
+            q, t = self._match(query.descriptors, train.descriptors, train.points)
+            return q.astype(np.int32), t.astype(np.int32)
+        q_bins = query.query_bins(self.bin_deg)
+        t_bins = train.train_bins(self.bin_deg)
+        q_out, t_out = [], []
+        for (q_sel, q_desc), (t_sel, t_desc, t_pts) in zip(q_bins, t_bins):
+            if len(q_sel) == 0 or len(t_sel) < 2:
+                continue
+            qi, ti = self._match(q_desc, t_desc, t_pts)
+            if len(qi):
+                q_out.append(q_sel[qi])
+                t_out.append(t_sel[ti])
+        if not q_out:
+            return empty, empty
+        return np.concatenate(q_out).astype(np.int32), np.concatenate(t_out).astype(np.int32)
+
+    def _match(self, query: np.ndarray, train: np.ndarray, train_pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        dtype = cv2.CV_32S if self.norm == cv2.NORM_HAMMING else cv2.CV_32F
+        k_nn = min(4, len(train))
+        dist, nn = cv2.batchDistance(query, train, dtype, normType=self.norm, K=k_nn)
+        if k_nn == 2:
+            sec = dist[:, 1]
+        else:
+            p0 = train_pts[nn[:, 0]]
+            sec = dist[:, -1].astype(np.float32)
+            found = np.zeros(len(query), bool)
+            for k in range(1, k_nn):
+                far = ((train_pts[nn[:, k]] - p0) ** 2).sum(axis=1) > _DISTINCT_RADIUS_SQ
+                take = (~found) & far
+                sec[take] = dist[take, k]
+                found |= far
+        ok = (dist[:, 0] <= self.max_distance) & (dist[:, 0] < self.ratio * sec)
+        q_idx = np.flatnonzero(ok)
+        return q_idx, nn[q_idx, 0]
