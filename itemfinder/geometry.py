@@ -127,3 +127,168 @@ def plausible_quad(quad: np.ndarray, ref_size: tuple[int, int], frame_size: tupl
     return 1 / 3 < aspect / ref_aspect < 3
 
 
+def vote_clusters(
+    ref: Features,
+    frame: Features,
+    ref_idx: np.ndarray,
+    frame_idx: np.ndarray,
+    ref_size: tuple[int, int],
+    p: GeometryParams,
+    frame_size: tuple[int, int] | None = None,
+) -> list[np.ndarray]:
+    """Group matches that agree on the product's position and scale; returns match-index arrays."""
+    d_angle = (frame.angles[frame_idx] - ref.angles[ref_idx] + 180.0) % 360.0 - 180.0
+    scale = frame.sizes[frame_idx] / ref.sizes[ref_idx]
+    ref_max = float(max(ref_size))
+    prod_side = ref_max * scale
+    max_side = 0.85 * max(frame_size) if frame_size is not None else 1e6
+    upright = np.flatnonzero((np.abs(d_angle) <= p.max_rotation_deg) & (prod_side >= 32.0) & (prod_side <= max_side))
+    if len(upright) < p.min_votes:
+        return []
+    r, f = ref_idx[upright], frame_idx[upright]
+    sc = scale[upright]
+    theta = np.deg2rad(d_angle[upright])
+    cos, sin = np.cos(theta), np.sin(theta)
+    v = np.float32(ref_size) / 2 - ref.points[r]  # keypoint -> reference centre
+    centers = frame.points[f] + sc[:, None] * np.stack(
+        [cos * v[:, 0] - sin * v[:, 1], sin * v[:, 0] + cos * v[:, 1]], 1
+    )
+    if frame_size is not None:
+        fw, fh = frame_size
+        margin = 0.15 * max(fw, fh)
+        near_frame = (
+            (centers[:, 0] >= -margin)
+            & (centers[:, 0] <= fw + margin)
+            & (centers[:, 1] >= -margin)
+            & (centers[:, 1] <= fh + margin)
+        )
+        upright, sc, centers = upright[near_frame], sc[near_frame], centers[near_frame]
+        if len(upright) < p.min_votes:
+            return []
+
+    log_step = float(np.log(p.scale_bin))
+    scale_bin = np.round(np.log(sc) / log_step).astype(np.int64)
+    bin_width = p.location_bin * ref_max * (p.scale_bin ** scale_bin.astype(np.float64))
+    cx_arr = np.floor(centers[:, 0] / bin_width).astype(np.int64)
+    cy_arr = np.floor(centers[:, 1] / bin_width).astype(np.int64)
+    key1d = ((scale_bin + 64) << 40) | (((cx_arr + 524288) & 0xFFFFF) << 20) | ((cy_arr + 524288) & 0xFFFFF)
+    uniq_k, first_idx, counts = np.unique(key1d, return_index=True, return_counts=True)
+
+    # Large-scale bins cover far more pixel area and collect proportionally more random matches;
+    # normalize by expected background density so compact true-scale clusters rank first.
+    if frame_size is not None:
+        frame_area = max(1.0, float(frame_size[0] * frame_size[1]))
+        sb_u = scale_bin[first_idx]
+        uniq_sb, sb_counts = np.unique(scale_bin, return_counts=True)
+        sb_map = dict(zip(uniq_sb.tolist(), sb_counts.tolist()))
+        n_sb = np.array([sb_map[int(s)] for s in sb_u], dtype=np.float64)
+        w_u = p.location_bin * ref_max * (p.scale_bin ** sb_u.astype(np.float64))
+        scores = counts / (1.0 + n_sb * (w_u * w_u) / frame_area)
+    else:
+        scores = counts.astype(np.float64)
+
+    clusters: list[np.ndarray] = []
+    used = np.zeros(len(upright), bool)
+    for i in np.argsort(-scores):
+        if counts[i] < p.min_votes:
+            continue
+        if len(clusters) >= p.max_clusters:
+            break
+        fi0 = first_idx[i]
+        sb, cx, cy = int(scale_bin[fi0]), int(cx_arr[fi0]), int(cy_arr[fi0])
+        width = p.location_bin * ref_max * (p.scale_bin ** float(sb))
+        mid = (np.array([cx, cy]) + 0.5) * width
+        # Bins are hard-edged; gather the neighbourhood so a cluster isn't split across a border.
+        near = (np.abs(scale_bin - sb) <= 1) & (np.abs(centers - mid) <= 1.5 * width).all(axis=1)
+        if used[near].mean() > 0.5:
+            continue
+        used |= near
+        clusters.append(upright[near])
+    return clusters
+
+
+def find_instances(
+    ref: Features,
+    frame: Features,
+    ref_idx: np.ndarray,
+    frame_idx: np.ndarray,
+    ref_size: tuple[int, int],
+    frame_size: tuple[int, int],
+    p: GeometryParams,
+) -> list[Detection]:
+    """Fit a geometric transform per vote cluster. Sizes are (width, height)."""
+    w, h = ref_size
+    ref_corners = np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2)
+    min_area = p.min_area_fraction * frame_size[0] * frame_size[1]
+    # A package with features in both its upper and lower halves shouldn't match on one half alone
+    # (the failure mode when variants share a top brand logo and differ on the flavor label below).
+    if len(ref) >= 20:
+        ry = ref.points[:, 1]
+        has_both_halves = float((ry < 0.46 * h).mean()) >= 0.20 and float((ry > 0.54 * h).mean()) >= 0.20
+    else:
+        has_both_halves = False
+    mid_y = 0.5 * h
+    all_ref_pts = ref.points[ref_idx]
+    all_frm_pts = frame.points[frame_idx]
+    thresh_sq = p.ransac_threshold * p.ransac_threshold
+
+    detections: list[Detection] = []
+    for members in vote_clusters(ref, frame, ref_idx, frame_idx, ref_size, p, frame_size):
+        if len(members) < max(p.min_inliers, 4):
+            continue
+        src = ref.points[ref_idx[members]]
+        dst = frame.points[frame_idx[members]]
+        H = quad = None
+        n_inliers = 0
+        if p.affine_below == 0 or len(members) >= p.affine_below:
+            H_cand, mask = cv2.findHomography(
+                src, dst, cv2.USAC_DEFAULT, p.ransac_threshold, maxIters=1000, confidence=0.995
+            )
+            if H_cand is not None and int(mask.sum()) >= p.min_inliers:
+                q_cand = cv2.perspectiveTransform(ref_corners, H_cand).reshape(4, 2)
+                if plausible_quad(q_cand, ref_size, frame_size, min_area):
+                    H, quad, n_inliers = H_cand, q_cand, int(mask.sum())
+        # Narrow labels (e.g. jugs) overfit 8-DOF perspective even above affine_below; fall back to 6-DOF affine,
+        # and if horizontal-only points shear 6-DOF affine, fall back to 4-DOF similarity (no shear).
+        if H is None and p.affine_below > 0:
+            for estimator in (cv2.estimateAffine2D, cv2.estimateAffinePartial2D):
+                M, mask = estimator(
+                    src,
+                    dst,
+                    method=cv2.RANSAC,
+                    ransacReprojThreshold=p.ransac_threshold,
+                    maxIters=1000,
+                    confidence=0.995,
+                )
+                if M is not None and int(mask.sum()) >= p.min_inliers:
+                    H_cand = np.vstack([M, [0.0, 0.0, 1.0]])
+                    q_cand = cv2.perspectiveTransform(ref_corners, H_cand).reshape(4, 2)
+                    if plausible_quad(q_cand, ref_size, frame_size, min_area):
+                        H, quad, n_inliers = H_cand, q_cand, int(mask.sum())
+                        break
+        if H is None or quad is None:
+            continue
+
+        one_sided = False
+        if has_both_halves:
+            proj = cv2.perspectiveTransform(all_ref_pts.reshape(-1, 1, 2), H).reshape(-1, 2)
+            consistent_y = all_ref_pts[((proj - all_frm_pts) ** 2).sum(axis=1) < thresh_sq, 1]
+            n_cons = len(consistent_y)
+            n_top = int((consistent_y < mid_y).sum())
+            n_bot = n_cons - n_top
+            if min(n_top, n_bot) < max(2, int(0.04 * n_cons)):
+                y_span = float(np.percentile(consistent_y, 90) - np.percentile(consistent_y, 10)) if n_cons >= 4 else 0.0
+                if n_cons >= 55 and y_span < 0.24 * h:
+                    continue
+                one_sided = True
+        detections.append(Detection(quad, n_inliers, len(members), one_sided=one_sided))
+    return detections
+
+
+def suppress_overlaps(detections: list[Detection], iou_threshold: float = 0.3) -> list[Detection]:
+    """Greedy non-maximum suppression on quads, strongest (most inliers) first."""
+    kept: list[Detection] = []
+    for det in sorted(detections, key=lambda d: d.inliers, reverse=True):
+        if all(quad_iou(det.corners, k.corners) < iou_threshold for k in kept):
+            kept.append(det)
+    return kept
