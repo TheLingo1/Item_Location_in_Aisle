@@ -103,3 +103,112 @@ def warped_layout(frame_bgr: np.ndarray, corners: np.ndarray, ref_mask: np.ndarr
         inside = cv2.warpPerspective(np.full(roi.shape[:2], 255, np.uint8), M, (w, h), flags=cv2.INTER_NEAREST)
         mask = cv2.bitwise_and(ref_mask, inside)
     return color_layout(warped, mask)
+def passes(
+    reference: ColorLayout,
+    detection: ColorLayout,
+    p: ColorParams,
+    one_sided: bool = False,
+    inliers: int = 0,
+) -> bool:
+    ref_cells = reference.cells
+    det_cells = detection.cells
+    # Strong two-half geometric matches (>=110 inliers) occasionally hit a Walmart hero-image
+    # top/bottom promo banner absent on the physical box; allow dropping one extreme border row.
+    if inliers >= 90 and not one_sided:
+        rc = ref_cells.reshape(_ROWS, _COLS, 3).copy()
+        dc = det_cells.reshape(_ROWS, _COLS, 3)
+        for edge_r in (0, _ROWS - 1):
+            v = ~np.isnan(rc[edge_r, :, 0]) & ~np.isnan(dc[edge_r, :, 0])
+            if v.sum() >= 2 and float(np.linalg.norm(rc[edge_r, v, 1:] - dc[edge_r, v, 1:], axis=1).mean()) > 32.0:
+                rc[edge_r] = np.nan
+                ref_cells = rc.reshape(_ROWS * _COLS, 3)
+                break
+
+    ok = ~np.isnan(ref_cells[:, 0]) & ~np.isnan(det_cells[:, 0])
+    if ok.sum() < _MIN_CELLS:
+        return True
+    r = ref_cells[ok]
+    d = det_cells[ok]
+    rab, dab = r[:, 1:], d[:, 1:]
+
+    # 1. Absolute chroma consistency under bounded positive saturation scale + white-balance shift.
+    denom = float((rab * rab).sum())
+    gamma = float(np.clip((rab * dab).sum() / denom, 0.45, 1.35)) if denom > 1.0 else 1.0
+    wb = np.clip((dab - gamma * rab).mean(axis=0), -12.0, 12.0)
+    diff_ab = dab - (gamma * rab + wb)
+    cell_err = np.linalg.norm(diff_ab, axis=1)
+    mean_err = float(cell_err.mean())
+    if mean_err > p.max_chroma_error:
+        return False
+
+    # Row-wise band check: if >=2 rows disagree strongly, a flavor band / label region changed color.
+    full_err = np.full(_ROWS * _COLS, np.nan, np.float32)
+    full_err[ok] = cell_err
+    row_means = sorted(
+        (float(row[~np.isnan(row)].mean()) for row in full_err.reshape(_ROWS, _COLS) if (~np.isnan(row)).sum() >= 2),
+        reverse=True,
+    )
+    if len(row_means) >= 2 and row_means[1] > p.max_band_error:
+        return False
+
+    # Cool (green/blue) and warm (red/orange/yellow) accent regions cannot flip hue quadrant:
+    # separates individual spice jars (Blue Montreal Steak vs Maroon Smokehouse Maple),
+    # Morton salt boxes (Green vs Red vs White), and SunnyD Smooth vs Tangy.
+    cool = (rab[:, 0] <= -8.0) | (rab[:, 1] <= -8.0)
+    if int(cool.sum()) >= 2:
+        c_cos = _pearson(rab[cool], dab[cool])
+        if c_cos is not None and c_cos < p.min_quadrant_cos:
+            return False
+    warm = (rab[:, 0] >= 16.0) | (rab[:, 1] >= 20.0)
+    if int(warm.sum()) >= 3:
+        w_cos = _pearson(rab[warm], dab[warm])
+        if w_cos is not None and w_cos < p.min_quadrant_cos:
+            return False
+
+    # Strongly colored packages (e.g. all-red Ritz, all-orange SunnyD) must keep their dominant hue.
+    mean_chroma = float(np.linalg.norm(rab.mean(axis=0)))
+    if mean_chroma >= 15.0:
+        cos_ab = _pearson(rab, dab)
+        min_cos = 0.76 if mean_chroma >= 30.0 else 0.65
+        if cos_ab is not None and cos_ab < min_cos:
+            return False
+
+    # 2. Spatial pattern correlation across chroma and lightness.
+    rx_ab, dx_ab = rab - rab.mean(axis=0), dab - dab.mean(axis=0)
+    rx_l, dx_l = r[:, 0] - r[:, 0].mean(), d[:, 0] - d[:, 0].mean()
+    corr_ab = _pearson(rx_ab, dx_ab)
+    corr_l = _pearson(rx_l, dx_l)
+    r_3d = np.column_stack([_LIGHTNESS_WEIGHT * rx_l, rx_ab])
+    d_3d = np.column_stack([_LIGHTNESS_WEIGHT * dx_l, dx_ab])
+    corr_3d = _pearson(r_3d, d_3d)
+
+    if reference.spread >= p.min_reference_spread:
+        if inliers >= 90 and not one_sided and mean_err <= 22.0:
+            return corr_ab is None or corr_ab >= 0.42
+        req = max(p.min_correlation, 0.78) if one_sided else p.min_correlation
+        if corr_ab is not None and corr_ab < req:
+            return False
+        # Glossy curved cans/lids under HDR lighting can wash out L* despite a crisp chroma match.
+        if corr_ab is not None and corr_ab >= 0.74 and mean_err <= 15.0:
+            return (corr_l is None or corr_l >= 0.05) and (corr_3d is None or corr_3d >= 0.45)
+        if corr_l is not None and corr_l < 0.22:
+            return False
+        return corr_3d is None or corr_3d >= p.min_correlation
+
+    if reference.lightness_spread >= 28.0:
+        req_l = 0.80 if reference.lightness_spread >= 55.0 else p.min_correlation
+        if corr_l is not None and corr_l < req_l:
+            return False
+        if reference.spread >= 10.0:
+            min_ab = 0.70 if reference.spread >= 12.0 else 0.62
+            if corr_ab is not None and corr_ab < min_ab:
+                return False
+            if corr_3d is not None and corr_3d < 0.65:
+                return False
+        return True
+
+    if reference.spread >= 18.0:
+        return (corr_l is None or corr_l >= 0.20) and (corr_3d is None or corr_3d >= 0.25)
+
+    min_3d = 0.22 if one_sided else 0.08
+    return corr_3d is None or corr_3d >= min_3d
