@@ -72,3 +72,98 @@ class FrameFeatures:
     color_scale: float = 1.0
 
 
+class ItemFinder:
+    def __init__(self, config: FinderConfig = FinderConfig()):
+        self.config = config
+        if config.features == "orb":
+            self._frame_orb = OrbExtractor(config.frame_orb)
+            self._ref_orb = OrbExtractor(config.reference_orb)
+            bin_deg = min(24.0, config.geometry.max_rotation_deg) if config.angle_binned_matching else None
+            self._matcher = RatioMatcher(cv2.NORM_HAMMING, config.ratio, config.max_distance, bin_deg)
+        elif config.features == "xfeat":
+            self._xfeat = XFeatExtractor(config.xfeat)
+            self._matcher = RatioMatcher(cv2.NORM_L2, config.xfeat_ratio, config.xfeat_max_distance)
+        else:
+            raise ValueError(f"unknown feature backend {config.features!r}")
+
+    def load_product(self, paths: list[str | Path], name: str | None = None) -> Product:
+        if not paths:
+            raise ValueError("at least one product image is required")
+        refs = [load_reference(p, self.config.reference_max_side) for p in paths]
+        if self.config.features == "orb":
+            feats = [self._orb_reference_features(r) for r in refs]
+        else:
+            sizes = self.config.xfeat_reference_sizes
+            feats = [reference_pyramid(self._xfeat, r.image, r.mask, sizes) for r in refs]
+        for ref, f in zip(refs, feats):
+            if len(f) < self.config.geometry.min_inliers:
+                raise ValueError(f"{ref.path}: only {len(f)} features; image too plain to match")
+        layouts = [color_layout(r.image, r.mask) for r in refs]
+        return Product(name or Path(paths[0]).parent.name, refs, feats, layouts)
+
+    def _orb_reference_features(self, ref: Reference) -> Features:
+        """ORB features of a listing photo in its own coordinates, plus its synthetic side views."""
+        cfg = self.config
+        parts = [self._ref_orb.extract(ref.gray, ref.mask)]
+        h, w = ref.gray.shape
+        yaws = (-cfg.view_yaw_deg, cfg.view_yaw_deg) if cfg.view_yaw_deg else ()
+        for k, yaw in enumerate(yaws):
+            image, mask, to_ref = perspective_view(ref.image, ref.mask, yaw)
+            # One view brighter and more saturated, the other darker and duller.
+            sign = 1.0 if k % 2 == 0 else -1.0
+            image = jitter_bgr(image, 1.0 + sign * cfg.view_jitter, 1.0 - sign * cfg.view_jitter)
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            if cfg.view_blur > 0:
+                gray = cv2.GaussianBlur(gray, (0, 0), cfg.view_blur)
+            f = self._ref_orb.extract(gray, mask)
+            if len(f) == 0:
+                continue
+            canon = cv2.perspectiveTransform(f.points.reshape(-1, 1, 2).astype(np.float64), to_ref).reshape(-1, 2)
+            xi = np.clip(np.round(canon[:, 0]).astype(int), 0, w - 1)
+            yi = np.clip(np.round(canon[:, 1]).astype(int), 0, h - 1)
+            inside = (canon[:, 0] > -0.5) & (canon[:, 0] < w - 0.5) & (canon[:, 1] > -0.5) & (canon[:, 1] < h - 0.5)
+            keep = inside & (ref.mask[yi, xi] > 0)
+            parts.append(Features(canon.astype(np.float32), f.sizes, f.angles, f.descriptors).subset(keep))
+        pooled = parts[0].extend_novel(Features.concat(parts[1:]), 4.5) if len(parts) > 1 else parts[0]
+        if cfg.angle_binned_matching and self._matcher.bin_deg is not None:
+            pooled.train_bins(self._matcher.bin_deg)
+        return pooled
+    def prepare(self, frame_bgr: np.ndarray) -> FrameFeatures:
+        """Extract frame features once; reuse them for every product searched in this frame."""
+        h, w = frame_bgr.shape[:2]
+        scale = min(1.0, self.config.frame_max_side / max(h, w))
+        size = (round(w * scale), round(h * scale))
+        if self.config.features == "orb":
+            gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+            if scale < 1.0:
+                gray = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
+            feats = self._frame_orb.extract(gray)
+            if self.config.angle_binned_matching and self._matcher.bin_deg is not None:
+                feats.query_bins(self._matcher.bin_deg)
+        else:
+            small = cv2.resize(frame_bgr, size, interpolation=cv2.INTER_AREA) if scale < 1.0 else frame_bgr
+            feats = self._xfeat.extract(small)
+        cs = self.config.color_scale
+        color = frame_bgr if cs >= 1.0 else cv2.resize(frame_bgr, (round(w * cs), round(h * cs)), interpolation=cv2.INTER_AREA)
+        return FrameFeatures(feats, scale, size, color, 1.0 if cs >= 1.0 else cs)
+
+    def find(self, product: Product, frame: FrameFeatures) -> list[Detection]:
+        """Locate product instances; corners are in original-frame pixels, strongest first."""
+        cfg = self.config
+        detections: list[Detection] = []
+        for i, (ref, ref_feats) in enumerate(zip(product.references, product.features)):
+            frame_idx, ref_idx = self._matcher.match(frame.features, ref_feats)
+            if len(frame_idx) < cfg.geometry.min_inliers:
+                continue
+            found = find_instances(ref_feats, frame.features, ref_idx, frame_idx, ref.size, frame.size, cfg.geometry)
+            to_color = frame.color_scale / frame.scale
+            for det in found:
+                det.reference = i
+                layout = warped_layout(frame.color, det.corners * to_color, ref.mask)
+                if passes(product.layouts[i], layout, cfg.color, det.one_sided, det.inliers):
+                    detections.append(det)
+        kept = suppress_overlaps(detections)[: cfg.max_instances]
+        return [d.scaled(1.0 / frame.scale) for d in kept]
+
+    def detect(self, product: Product, frame_bgr: np.ndarray) -> list[Detection]:
+        return self.find(product, self.prepare(frame_bgr))
