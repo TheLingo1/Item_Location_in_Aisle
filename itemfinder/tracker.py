@@ -153,3 +153,93 @@ class SearchSession:
         return True
 
 
+class LiveSession(SearchSession):
+    """SearchSession for a live stream: detection runs on a worker thread.
+
+    Tracking keeps pace with the camera while a slow detection is in flight. Meanwhile
+    the whole scene's frame-to-frame motion (a shelf is close to planar) is accumulated,
+    so when the detection finishes its boxes are moved from the frame it ran on to the
+    current one before they confirm or start tracks.
+    """
+
+    _SCENE_POINTS = 150
+    def __init__(
+        self,
+        finder: ItemFinder,
+        product: Product,
+        params: TrackerParams = TrackerParams(),
+        segmenter: ProductSegmenter | None = None,
+        decode_all_segments: bool = False,
+    ):
+        super().__init__(finder, product, params, segmenter=segmenter, decode_all_segments=decode_all_segments)
+        self._pool = ThreadPoolExecutor(max_workers=1)
+        self._pending: Future[tuple[list[Detection], list[SegmentedProduct]]] | None = None
+        self._motion: np.ndarray | None = None  # original-pixel homography: detection frame -> latest frame
+        self._since_detect = 0
+    def process(self, frame_bgr: np.ndarray, features: FrameFeatures | None = None) -> list[Detection]:
+        p = self.params
+        self._frame += 1
+        h, w = frame_bgr.shape[:2]
+        gray = self._small_gray(frame_bgr)
+        if self._prev is not None:
+            if self._pending is not None and self._motion is not None:
+                step = self._scene_motion(gray)
+                self._motion = None if step is None else step @ self._motion
+            self._tracks = [t for t in self._tracks if self._follow(t, gray, (w, h))]
+        if self._pending is not None and self._pending.done():
+            detections, segs = self._pending.result()
+            self.last_segments = segs
+            if self._motion is not None:  # scene motion lost mid-flight: result can't be placed, drop it
+                self._confirm([warp_detection(d, self._motion, (w, h)) for d in detections], gray)
+            self._pending = None
+        if self._pending is None and (not self._tracks or self._since_detect >= p.redetect_every):
+            self._pending = self._pool.submit(self._detect_worker, frame_bgr.copy())
+            self._motion = np.eye(3)
+            self._since_detect = 0
+        self._since_detect += 1
+        for t in self._tracks:
+            t.age += 1
+        self._tracks = [t for t in self._tracks if t.age <= p.max_age]
+        self._prev = gray
+        return self._reported()
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+    def _detect_worker(self, frame_bgr: np.ndarray) -> tuple[list[Detection], list[SegmentedProduct]]:
+        detections = self.finder.detect(self.product, frame_bgr)
+        segs: list[SegmentedProduct] = []
+        if self.segmenter is not None and (detections or self.decode_all_segments):
+            segs = self.segmenter.attach(frame_bgr, detections, self.decode_all_segments)
+        return detections, segs
+
+    def _scene_motion(self, gray: np.ndarray) -> np.ndarray | None:
+        # Half-size tracking gray (~270x480) is plenty for global planar shelf motion and ~6x faster.
+        h, w = gray.shape
+        prev_half = cv2.resize(self._prev, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        curr_half = cv2.resize(gray, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        points = cv2.goodFeaturesToTrack(prev_half, self._SCENE_POINTS, 0.01, 8)
+        flow = None if points is None else _flow_homography(prev_half, curr_half, points, self.params)
+        if flow is None:
+            return None
+        s = 0.5 * self.params.scale
+        scale_mat = np.diag([s, s, 1.0])
+        return np.linalg.inv(scale_mat) @ flow[0] @ scale_mat
+
+
+
+def _flow_homography(
+    prev: np.ndarray, gray: np.ndarray, points: np.ndarray, p: TrackerParams
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """LK-track `points` from prev to gray; return (homography, surviving points) or None if lost."""
+    if len(points) < p.min_points:
+        return None
+    p1, st, _ = cv2.calcOpticalFlowPyrLK(prev, gray, points, None, **_LK)
+    back, st_back, _ = cv2.calcOpticalFlowPyrLK(gray, prev, p1, None, **_LK)
+    ok = (st.ravel() == 1) & (st_back.ravel() == 1) & (np.abs(back - points).reshape(-1, 2).max(1) < p.fb_error)
+    if ok.sum() < p.min_points:
+        return None
+    H, inl = cv2.findHomography(points[ok], p1[ok], cv2.RANSAC, 2.0)
+    if H is None or inl.sum() < p.min_points:
+        return None
+    return H, p1[ok][inl.ravel().astype(bool)]
