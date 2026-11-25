@@ -116,3 +116,122 @@ def _rate(num: int, den: int) -> str:
     return f"{num / den:.0%}" if den else "-"
 
 
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--manifest", type=Path, default=Path("benchmark/candidates.json"))
+    ap.add_argument(
+        "--videos", type=Path, nargs="+", default=[Path("test_videos")], help="video files and/or directories of videos"
+    )
+    ap.add_argument("--step", type=int, default=2, help="process every Nth frame")
+    ap.add_argument(
+        "--track",
+        type=int,
+        default=0,
+        metavar="N",
+        help="detect-then-track with full detection every N frames (1 = detect every frame, flow fills misses); forces --step 1",
+    )
+    ap.add_argument("--only", nargs="+", metavar="SLUG", help="restrict to these products")
+    ap.add_argument("--set", nargs="+", default=[], metavar="FIELD=VALUE", help="override FinderConfig fields")
+    ap.add_argument("--save-best", type=Path, help="write the strongest detection frame per product/video here")
+    ap.add_argument("--results", type=Path, default=Path("benchmark/results.json"))
+    args = ap.parse_args()
+    if args.track:
+        args.step = 1
+
+    entries = json.loads(args.manifest.read_text())["products"]
+    if args.only:
+        entries = [e for e in entries if e["slug"] in args.only]
+    config = apply_overrides(FinderConfig(), args.set)
+    finder = ItemFinder(config)
+    products = {
+        e["slug"]: finder.load_product([PRODUCTS_DIR / e["slug"] / r for r in e.get("references", ["0.jpg"])], e["slug"])
+        for e in entries
+    }
+    positives = {e["slug"]: set(e["videos"]) for e in entries}
+    videos = sorted(
+        {f for p in args.videos for f in (p.iterdir() if p.is_dir() else [p]) if f.suffix.lower() in VIDEO_SUFFIXES}
+    )
+    tallies = {(slug, v.name): Tally() for slug in products for v in videos}
+    prepare_s = find_s = 0.0
+    n_frames = n_prepared = 0
+
+    for video in videos:
+        keyframes = load_keyframes(video)
+        cap = open_capture(str(video))
+        t_video = time.perf_counter()
+        sessions = (
+            {slug: SearchSession(finder, p, TrackerParams(redetect_every=args.track)) for slug, p in products.items()}
+            if args.track
+            else {}
+        )
+        for index, frame in iter_frames(cap, args.step):
+            t0 = time.perf_counter()
+            feats = None
+            if not args.track or any(s.needs_detection() for s in sessions.values()):
+                feats = finder.prepare(frame)
+                n_prepared += 1
+            t1 = time.perf_counter()
+            prepare_s += t1 - t0
+            for slug, product in products.items():
+                if video.name not in positives[slug]:
+                    gt = []
+                elif slug in keyframes:
+                    gt = boxes_at(keyframes[slug], index)
+                else:
+                    gt = None
+                detections = sessions[slug].process(frame, feats) if args.track else finder.find(product, feats)
+                tallies[slug, video.name].add(index, detections, frame, args.save_best is not None, gt)
+            find_s += time.perf_counter() - t1
+            n_frames += 1
+        cap.release()
+        print(f"{video.name}: {time.perf_counter() - t_video:.1f}s", flush=True)
+
+    results: dict = {"config": dataclasses.asdict(config), "step": args.step, "track": args.track}
+    print(
+        f"\n{'product':36} {'own hits':>9} {'FP rate':>8} {'visible':>8} {'recall@1':>9} {'precision':>10} {'ctr err':>8}"
+    )
+    for slug in products:
+        own = [tallies[slug, v.name] for v in videos if v.name in positives[slug]]
+        other = [tallies[slug, v.name] for v in videos if v.name not in positives[slug]]
+        everything = own + other
+        visible = sum(t.visible for t in own)
+        errors = [e for t in own for e in t.center_errors]
+        print(
+            f"{slug:36} {_rate(sum(t.hits for t in own), sum(t.frames for t in own)):>9}"
+            f" {_rate(sum(t.hits for t in other), sum(t.frames for t in other)):>8}"
+            f" {visible:>8} {_rate(sum(t.top_correct for t in own), visible):>9}"
+            f" {_rate(sum(t.correct for t in everything), sum(t.detections for t in everything)):>10}"
+            f" {np.mean(errors) if errors else float('nan'):>8.2f}"
+        )
+        results[slug] = {v.name: tallies[slug, v.name].summary() | {"positive": v.name in positives[slug]} for v in videos}
+    print(
+        "\nown hits: frames with any detection in the product's videos; FP rate: same, other videos.\n"
+        "visible/recall@1: annotated frames showing the product / share where the top detection is on it.\n"
+        "precision: detections on a labeled box, over all scored detections; ctr err: top-detection centre\n"
+        "offset in box diagonals."
+    )
+    if n_frames:
+        print(
+            f"\n{n_frames} frames, {config.features} features extracted on {n_prepared}: "
+            f"{1000 * prepare_s / max(1, n_prepared):.0f} ms per extraction; "
+            f"match+geometry+tracking {1000 * find_s / n_frames / max(1, len(products)):.1f} ms/frame/product; "
+            f"overall {1000 * (prepare_s + find_s) / n_frames:.0f} ms/frame"
+        )
+
+    args.results.parent.mkdir(parents=True, exist_ok=True)
+    args.results.write_text(json.dumps(results, indent=2) + "\n")
+    print(f"results: {args.results}")
+
+    if args.save_best:
+        args.save_best.mkdir(parents=True, exist_ok=True)
+        for (slug, video_name), t in tallies.items():
+            if t.best is None or t.best_frame is None:
+                continue
+            tag = "" if video_name in positives[slug] else "FP__"
+            draw_detections(t.best_frame, t.best[2], slug)
+            cv2.imwrite(str(args.save_best / f"{tag}{slug}__{Path(video_name).stem}.jpg"), t.best_frame)
+        print(f"best frames: {args.save_best}")
+
+
+if __name__ == "__main__":
+    main()
