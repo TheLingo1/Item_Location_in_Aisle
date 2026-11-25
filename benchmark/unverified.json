@@ -1,0 +1,9 @@
+{
+  "products": [
+    {"slug": "gushers_strawberry_tropical_42ct", "walmart_id": "537865131", "videos": ["IMG_4844.MOV"]},
+    {"slug": "bens_ready_rice_jasmine_8_5oz", "walmart_id": "131735446", "videos": ["IMG_4846.MOV", "IMG_4847.MOV"]},
+    {"slug": "huy_fong_sriracha_17oz", "walmart_id": "1118007371", "videos": ["IMG_4846.MOV", "IMG_4847.MOV"]},
+    {"slug": "tasty_bite_basmati_rice_8_8oz", "walmart_id": "28924095", "videos": ["IMG_4847.MOV"]},
+    {"slug": "kikkoman_less_sodium_soy_15oz", "walmart_id": "10452919", "videos": ["IMG_4846.MOV", "IMG_4847.MOV"]}
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "products": [
+    {"slug": "sunnyd_tangy_original_1gal", "walmart_id": "10308038", "videos": ["IMG_4842.MOV"]},
+    {"slug": "sunnyd_smooth_citrus_punch_1gal", "walmart_id": "10308037", "videos": ["IMG_4842.MOV"]},
+    {"slug": "ritz_fresh_stacks_original_11_8oz", "walmart_id": "35176551", "videos": ["IMG_4843.MOV"]},
+    {"slug": "town_house_flipsides_original_9_2oz", "walmart_id": "34311943", "videos": ["IMG_4843.MOV"]},
+    {"slug": "club_original_crackers_13_7oz", "walmart_id": "33571861", "videos": ["IMG_4843.MOV"]},
+    {"slug": "welchs_berries_n_cherries_22ct", "walmart_id": "2235838826", "videos": ["IMG_4844.MOV"]},
+    {"slug": "motts_assorted_fruit_snacks_40ct", "walmart_id": "45733406", "videos": ["IMG_4844.MOV"]},
+    {"slug": "scooby_doo_fruit_snacks_22ct", "walmart_id": "901230707", "videos": ["IMG_4844.MOV"]},
+    {"slug": "chunky_split_pea_ham_19oz", "walmart_id": "10321645", "videos": ["IMG_4845.MOV"]},
+    {"slug": "chunky_spicy_chicken_noodle_18_6oz", "walmart_id": "712825698", "videos": ["IMG_4845.MOV"]},
+    {"slug": "progresso_chicken_homestyle_noodles_19oz", "walmart_id": "10320662", "videos": ["IMG_4845.MOV"]},
+    {"slug": "annie_chuns_teriyaki_8_16oz", "walmart_id": "15194465895", "videos": ["IMG_4846.MOV", "IMG_4847.MOV"]},
+    {"slug": "annie_chuns_yakisoba_8_22oz", "walmart_id": "15143724210", "videos": ["IMG_4846.MOV", "IMG_4847.MOV"]},
+    {"slug": "grill_mates_smokehouse_maple_3_5oz", "walmart_id": "15716630", "videos": ["IMG_4849.MOV", "IMG_4850.MOV"]},
+    {"slug": "grill_mates_montreal_steak_3_4oz", "walmart_id": "10308051", "videos": ["IMG_4849.MOV", "IMG_4850.MOV"]},
+    {"slug": "lawrys_adobo_pepper_14_37oz", "walmart_id": "104926115", "videos": ["IMG_4849.MOV", "IMG_4850.MOV"]},
+    {"slug": "kinders_cowboy_butter_6_4oz", "walmart_id": "11711760459", "videos": ["IMG_4849.MOV", "IMG_4850.MOV"]},
+    {"slug": "mccormick_greek_seasoning_3_88oz", "walmart_id": "18872415952", "videos": ["IMG_4849.MOV", "IMG_4850.MOV"]},
+    {"slug": "slap_ya_mama_original_cajun_8oz", "walmart_id": "37620985", "videos": ["IMG_4849.MOV", "IMG_4850.MOV"]},
+    {"slug": "morton_coarse_kosher_salt_3lb", "walmart_id": "10318925", "videos": ["IMG_4850.MOV"]},
+    {"slug": "morton_canning_pickling_salt_4lb", "walmart_id": "10318924", "videos": ["IMG_4850.MOV"]},
+    {"slug": "morton_ice_cream_salt_4lb", "walmart_id": "10318347", "videos": ["IMG_4850.MOV"]},
+    {"slug": "arm_hammer_dual_defense_14lb", "walmart_id": "17717911491", "videos": ["IMG_4851.MOV"]},
+    {"slug": "tidy_cats_24_7_performance_20lb", "walmart_id": "10308706", "videos": ["IMG_4851.MOV"]}
+  ]
+}
