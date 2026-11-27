@@ -346,3 +346,127 @@ def build_dataset(video_paths: list[Path], out_dir: Path, frames_per_video: int 
     return yaml_path
 
 
+def train_model(
+    data_yaml: Path,
+    epochs: int = 20,
+    imgsz: int = 640,
+    batch: int = 4,
+    device: str | None = None,
+    resume: bool = False,
+) -> tuple[Path, Path]:
+    import torch
+    from ultralytics import YOLO
+
+    FOUNDATION_DIR.mkdir(parents=True, exist_ok=True)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    if device is None:
+        device = "mps" if torch.backends.mps.is_available() else ("0" if torch.cuda.is_available() else "cpu")
+
+    last_ckpt = Path("runs/segment/product_yolo11n_seg/weights/last.pt")
+    if resume and last_ckpt.is_file():
+        model = YOLO(str(last_ckpt))
+        results = model.train(resume=True)
+    else:
+        base_weights = FOUNDATION_DIR / "yolo11n-seg.pt"
+        model = YOLO(str(base_weights))
+        results = model.train(
+            data=str(data_yaml),
+            epochs=epochs,
+            imgsz=imgsz,
+            batch=batch,
+            device=device,
+            workers=0,
+            deterministic=False,
+            single_cls=True,
+            overlap_mask=True,
+            mask_ratio=4,
+            mosaic=0.0,
+            scale=0.5,
+            project=str(Path("runs/segment").resolve()),
+            name="product_yolo11n_seg",
+            exist_ok=True,
+            verbose=True,
+        )
+
+    save_dir = Path(results.save_dir)
+    best_pt = save_dir / "weights" / "best.pt"
+    if not best_pt.is_file():
+        best_pt = save_dir / "weights" / "last.pt"
+    shutil.copy2(best_pt, DEFAULT_PT)
+
+    # Evaluate on held-out test split (Project Proposal Section 4).
+    best_model = YOLO(str(DEFAULT_PT))
+    metrics = best_model.val(data=str(data_yaml), split="test", imgsz=imgsz, device=device, verbose=False)
+    summary = {
+        "box_precision": round(float(metrics.box.mp), 4),
+        "box_recall": round(float(metrics.box.mr), 4),
+        "box_mAP50": round(float(metrics.box.map50), 4),
+        "box_mAP50_95": round(float(metrics.box.map), 4),
+        "mask_precision": round(float(metrics.seg.mp), 4),
+        "mask_recall": round(float(metrics.seg.mr), 4),
+        "mask_mAP50": round(float(metrics.seg.map50), 4),
+        "mask_mAP50_95": round(float(metrics.seg.map), 4),
+    }
+    (MODELS_DIR / "product_seg_metrics.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print("Held-out test split metrics:", json.dumps(summary))
+
+    exported = Path(best_model.export(format="onnx", imgsz=imgsz, simplify=False))
+    if exported.resolve() != DEFAULT_ONNX.resolve():
+        shutil.move(str(exported), str(DEFAULT_ONNX))
+    print(f"Saved weights: {DEFAULT_PT} and {DEFAULT_ONNX}")
+    return DEFAULT_PT, DEFAULT_ONNX
+
+
+def _resolve_videos(patterns: list[str]) -> list[Path]:
+    paths: list[Path] = []
+    for pat in patterns:
+        expanded = [Path(p) for p in glob.glob(pat)] if any(ch in pat for ch in "*?[") else [Path(pat)]
+        for p in expanded:
+            if p.is_dir():
+                paths.extend(sorted(v for v in p.iterdir() if v.suffix.lower() in {".mov", ".mp4", ".avi", ".mkv"}))
+            elif p.is_file():
+                paths.append(p)
+    return sorted(dict.fromkeys(paths))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    b = sub.add_parser("build", help="auto-segment individual products in aisle videos into a YOLO-seg dataset")
+    b.add_argument("--videos", nargs="+", default=["test_videos"], help="video files, globs, or directories")
+    b.add_argument("--out", type=Path, default=DEFAULT_DATASET, help="output dataset directory")
+    b.add_argument("--frames-per-video", type=int, default=16, help="sharp frames sampled per video")
+
+    t = sub.add_parser("train", help="fine-tune yolo11n-seg and export models/product_seg.{pt,onnx}")
+    t.add_argument("--data", type=Path, default=DEFAULT_DATASET / "dataset.yaml")
+    t.add_argument("--epochs", type=int, default=20)
+    t.add_argument("--imgsz", type=int, default=640)
+    t.add_argument("--batch", type=int, default=4)
+    t.add_argument("--device", default=None)
+    t.add_argument("--resume", action="store_true", help="resume interrupted training from last.pt")
+
+    a = sub.add_parser("all", help="build dataset from videos, train yolo11n-seg, evaluate test split, export ONNX")
+    a.add_argument("--videos", nargs="+", default=["test_videos"])
+    a.add_argument("--out", type=Path, default=DEFAULT_DATASET)
+    a.add_argument("--frames-per-video", type=int, default=16)
+    a.add_argument("--epochs", type=int, default=20)
+    a.add_argument("--imgsz", type=int, default=640)
+    a.add_argument("--batch", type=int, default=4)
+    a.add_argument("--device", default=None)
+
+    args = ap.parse_args()
+    if args.cmd in ("build", "all"):
+        videos = _resolve_videos(args.videos)
+        if not videos:
+            raise SystemExit(f"No video files found for: {args.videos}")
+        yaml_path = build_dataset(videos, args.out, args.frames_per_video)
+        if args.cmd == "build":
+            return
+        train_model(yaml_path, args.epochs, args.imgsz, args.batch, args.device)
+    elif args.cmd == "train":
+        train_model(args.data, args.epochs, args.imgsz, args.batch, args.device, args.resume)
+
+
+if __name__ == "__main__":
+    main()
