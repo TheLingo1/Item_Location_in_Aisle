@@ -103,3 +103,114 @@ def _box_iou(a: np.ndarray, b: np.ndarray) -> float:
     return float(inter / max(ua, 1e-6))
 
 
+def _filter_product_boxes(boxes: np.ndarray, h: int, w: int) -> np.ndarray:
+    """Keep single-product boxes; drop price tags, shelf strips, and multi-product union boxes."""
+    if len(boxes) == 0:
+        return boxes
+    bw = boxes[:, 2] - boxes[:, 0]
+    bh = boxes[:, 3] - boxes[:, 1]
+    areas = bw * bh
+    frame_area = float(h * w)
+    keep = (
+        (areas >= 0.0008 * frame_area)
+        & (areas <= 0.30 * frame_area)
+        & (bw / np.maximum(bh, 1.0) < 3.2)
+        & (bh / np.maximum(bw, 1.0) < 5.0)
+    )
+    boxes = boxes[keep]
+    if len(boxes) <= 1:
+        return boxes
+
+    # Drop composite boxes that enclose >= 2 distinct smaller product boxes.
+    areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    order = np.argsort(areas)
+    boxes = boxes[order]
+    areas = areas[order]
+    single = np.ones(len(boxes), dtype=bool)
+    for i in range(len(boxes)):
+        bi, ai = boxes[i], areas[i]
+        inside: list[np.ndarray] = []
+        for j in range(i):
+            if not single[j] or areas[j] > 0.68 * ai:
+                continue
+            bj = boxes[j]
+            ix1, iy1 = max(bi[0], bj[0]), max(bi[1], bj[1])
+            ix2, iy2 = min(bi[2], bj[2]), min(bi[3], bj[3])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if inter / max(areas[j], 1e-6) >= 0.80:
+                if all(_box_iou(bj, prev) < 0.25 for prev in inside):
+                    inside.append(bj)
+                    if len(inside) >= 2:
+                        single[i] = False
+                        break
+    return boxes[single]
+
+
+def _clean_instance_masks(masks: np.ndarray, h: int, w: int) -> list[np.ndarray]:
+    """Clean, filter, and deduplicate binary `(H, W)` product masks."""
+    frame_area = float(h * w)
+    cleaned: list[tuple[int, np.ndarray]] = []
+    for raw in masks:
+        m = (raw > 0.5).astype(np.uint8)
+        if m.shape != (h, w):
+            m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
+        area = int(m.sum())
+        if area < max(160, int(0.0007 * frame_area)) or area > int(0.30 * frame_area):
+            continue
+        # Keep largest connected component so stray speckles don't corrupt polygon contours.
+        n_comp, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+        if n_comp <= 1:
+            continue
+        best_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        comp_area = int(stats[best_lbl, cv2.CC_STAT_AREA])
+        bw = stats[best_lbl, cv2.CC_STAT_WIDTH]
+        bh = stats[best_lbl, cv2.CC_STAT_HEIGHT]
+        if comp_area < max(160, int(0.0007 * frame_area)):
+            continue
+        if comp_area / max(1, bw * bh) < 0.36:
+            continue
+        cleaned.append((comp_area, labels == best_lbl))
+
+    # Smaller / tighter masks claim pixels first so union leaks don't swallow neighbours.
+    cleaned.sort(key=lambda item: item[0])
+    claimed = np.zeros((h, w), dtype=bool)
+    kept: list[np.ndarray] = []
+    for orig_area, m_bool in cleaned:
+        unclaimed = m_bool & ~claimed
+        rem_area = int(unclaimed.sum())
+        if rem_area < 0.60 * orig_area:
+            continue
+        claimed |= unclaimed
+        kept.append(unclaimed)
+    return kept
+
+
+def _mask_to_yolo_line(mask_bool: np.ndarray) -> str | None:
+    h, w = mask_bool.shape
+    cnts, _ = cv2.findContours(mask_bool.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None
+    c = max(cnts, key=cv2.contourArea)
+    if cv2.contourArea(c) < 120:
+        return None
+    peri = cv2.arcLength(c, True)
+    approx = cv2.approxPolyDP(c, 0.0025 * peri, True).reshape(-1, 2)
+    if len(approx) < 3:
+        approx = c.reshape(-1, 2)
+    if len(approx) < 3:
+        return None
+    xs = np.clip(approx[:, 0] / w, 0.0, 1.0)
+    ys = np.clip(approx[:, 1] / h, 0.0, 1.0)
+    coords = " ".join(f"{x:.5f} {y:.5f}" for x, y in zip(xs, ys))
+    return f"0 {coords}"
+
+
+def _write_sample(img_dir: Path, lbl_dir: Path, stem: str, image: np.ndarray, masks: list[np.ndarray]) -> int:
+    lines = [ln for m in masks if (ln := _mask_to_yolo_line(m)) is not None]
+    if not lines:
+        return 0
+    cv2.imwrite(str(img_dir / f"{stem}.jpg"), image, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    (lbl_dir / f"{stem}.txt").write_text("\n".join(lines) + "\n")
+    return len(lines)
+
+
