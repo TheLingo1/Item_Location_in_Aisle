@@ -214,3 +214,135 @@ def _write_sample(img_dir: Path, lbl_dir: Path, stem: str, image: np.ndarray, ma
     return len(lines)
 
 
+def _make_zoom_crop(
+    image: np.ndarray, masks: list[np.ndarray], rng: np.random.Generator, crop_size: int = 640
+) -> tuple[np.ndarray, list[np.ndarray]] | None:
+    """Create a native-resolution shelf crop so YOLO-nano learns small/close-up items too."""
+    h, w = image.shape[:2]
+    if min(h, w) <= crop_size or len(masks) < 4:
+        return None
+    # Center crop on a random product instance so every crop has dense shelf supervision.
+    target = masks[int(rng.integers(0, len(masks)))]
+    ys, xs = np.nonzero(target)
+    cy, cx = int(ys.mean()), int(xs.mean())
+    x0 = int(np.clip(cx - crop_size // 2 + int(rng.integers(-80, 81)), 0, w - crop_size))
+    y0 = int(np.clip(cy - crop_size // 2 + int(rng.integers(-80, 81)), 0, h - crop_size))
+    x1, y1 = x0 + crop_size, y0 + crop_size
+    crop_img = image[y0:y1, x0:x1]
+    crop_masks: list[np.ndarray] = []
+    for m in masks:
+        sub = m[y0:y1, x0:x1]
+        sub_area = int(sub.sum())
+        if sub_area >= 160 and sub_area >= 0.45 * int(m.sum()):
+            crop_masks.append(sub)
+    if len(crop_masks) < 2:
+        return None
+    return crop_img, crop_masks
+
+
+def _render_preview(image: np.ndarray, masks: list[np.ndarray], seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    vis = image.copy()
+    for m in masks:
+        color = rng.integers(65, 255, size=3, dtype=np.uint8)
+        vis[m] = (0.45 * image[m] + 0.55 * color).astype(np.uint8)
+        cnts, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(vis, cnts, -1, color.tolist(), 2, cv2.LINE_AA)
+    h, w = vis.shape[:2]
+    s = 720.0 / h
+    return cv2.resize(vis, (round(w * s), 720))
+
+
+def build_dataset(video_paths: list[Path], out_dir: Path, frames_per_video: int = 16) -> Path:
+    from ultralytics import SAM, YOLOWorld
+
+    FOUNDATION_DIR.mkdir(parents=True, exist_ok=True)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    for split in ("train", "val", "test"):
+        (out_dir / "images" / split).mkdir(parents=True, exist_ok=True)
+        (out_dir / "labels" / split).mkdir(parents=True, exist_ok=True)
+    preview_dir = out_dir / "previews"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+
+    det_model = YOLOWorld(str(FOUNDATION_DIR / "yolov8m-worldv2.pt"))
+    det_model.set_classes(RETAIL_PROMPTS)
+    sam_model = SAM(str(FOUNDATION_DIR / "mobile_sam.pt"))
+
+    rng = np.random.default_rng(42)
+    stats = {"train": [0, 0], "val": [0, 0], "test": [0, 0]}
+
+    for vpath in sorted(video_paths):
+        sampled = sample_sharp_frames(vpath, frames_per_video)
+        n = len(sampled)
+        if n == 0:
+            continue
+        # Contiguous temporal split per video (70% train, 15% val, 15% test) avoids adjacent-frame leakage.
+        n_val = max(1, round(0.15 * n)) if n >= 3 else 0
+        n_test = max(1, round(0.15 * n)) if n >= 4 else 0
+        n_train = n - n_val - n_test
+
+        vstem = vpath.stem
+        v_instances = 0
+        for i, (fidx, frame) in enumerate(sampled):
+            split = "train" if i < n_train else ("val" if i < n_train + n_val else "test")
+            h, w = frame.shape[:2]
+            res = det_model.predict(
+                frame, imgsz=1280, conf=0.03, iou=0.45, agnostic_nms=True, max_det=180, device="cpu", verbose=False
+            )[0]
+            boxes = _filter_product_boxes(res.boxes.xyxy.cpu().numpy(), h, w)
+            if len(boxes) == 0:
+                continue
+            sam_res = sam_model.predict(frame, bboxes=boxes.tolist(), device="cpu", verbose=False)[0]
+            if sam_res.masks is None:
+                continue
+            masks = _clean_instance_masks(sam_res.masks.data.cpu().numpy(), h, w)
+            if not masks:
+                continue
+
+            stem = f"{vstem}_f{fidx:04d}"
+            written = _write_sample(out_dir / "images" / split, out_dir / "labels" / split, stem, frame, masks)
+            if written:
+                stats[split][0] += 1
+                stats[split][1] += written
+                v_instances += written
+                if i in (0, n // 2):
+                    cv2.imwrite(
+                        str(preview_dir / f"{stem}__{split}.jpg"),
+                        _render_preview(frame, masks, seed=fidx),
+                        [cv2.IMWRITE_JPEG_QUALITY, 88],
+                    )
+            if split == "train":
+                zoom = _make_zoom_crop(frame, masks, rng, crop_size=640)
+                if zoom is not None:
+                    z_written = _write_sample(
+                        out_dir / "images" / "train", out_dir / "labels" / "train", f"{stem}_zoom", zoom[0], zoom[1]
+                    )
+                    if z_written:
+                        stats["train"][0] += 1
+                        stats["train"][1] += z_written
+        print(f"{vpath.name}: {n} frames -> {v_instances} segmented product instances")
+
+    yaml_path = out_dir / "dataset.yaml"
+    cfg = {
+        "path": str(out_dir.resolve()),
+        "train": "images/train",
+        "val": "images/val",
+        "test": "images/test",
+        "names": {0: "product"},
+    }
+    yaml_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    (out_dir / "stats.json").write_text(
+        json.dumps(
+            {k: {"images": v[0], "instances": v[1]} for k, v in stats.items()},
+            indent=2,
+        )
+        + "\n"
+    )
+    print(
+        f"Dataset ready at {yaml_path}: "
+        + ", ".join(f"{k}={v[0]} imgs ({v[1]} products)" for k, v in stats.items())
+    )
+    return yaml_path
+
+
