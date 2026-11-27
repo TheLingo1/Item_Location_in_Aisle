@@ -88,3 +88,83 @@ class ProductSegmenter:
         self.last_segments = segs
         return segs
 
+    def attach(
+        self, frame_bgr: np.ndarray, detections: list[Detection], decode_all: bool = False
+    ) -> list[SegmentedProduct]:
+        """Segment shelf products and attach the best matching product mask to each `Detection`."""
+        if not detections and not decode_all:
+            self.last_segments = []
+            return []
+
+        fh, fw = frame_bgr.shape[:2]
+        roi_offset = (0, 0)
+        source = frame_bgr
+
+        # If detections are small (e.g. spice bottles or distant boxes) and sit within one shelf
+        # neighbourhood, run YOLO-seg on that high-res window so neighboring items are segmented
+        # at ~2.5-3x finer resolution for the exact same single forward-pass cost.
+        if detections and not decode_all:
+            all_pts = np.concatenate([d.corners for d in detections], axis=0)
+            dx0, dy0 = all_pts.min(axis=0)
+            dx1, dy1 = all_pts.max(axis=0)
+            max_det_side = max(
+                max(float(np.ptp(d.corners[:, 0])), float(np.ptp(d.corners[:, 1]))) for d in detections
+            )
+            win = self.params.zoom_window
+            if (
+                max_det_side < self.params.zoom_below_px
+                and (dx1 - dx0) <= 0.72 * win
+                and (dy1 - dy0) <= 0.72 * win
+                and max(fw, fh) > win
+            ):
+                win_w, win_h = min(fw, win), min(fh, win)
+                cx, cy = 0.5 * (dx0 + dx1), 0.5 * (dy0 + dy1)
+                rx0 = int(np.clip(round(cx - 0.5 * win_w), 0, fw - win_w))
+                ry0 = int(np.clip(round(cy - 0.5 * win_h), 0, fh - win_h))
+                source = frame_bgr[ry0 : ry0 + win_h, rx0 : rx0 + win_w]
+                roi_offset = (rx0, ry0)
+
+        boxes, scores, coeffs, protos, r, pad_x, pad_y = self._infer_raw(source)
+        if len(boxes) == 0:
+            self.last_segments = []
+            if self.params.fallback_to_quad:
+                for det in detections:
+                    _apply_quad_fallback(det, (fw, fh))
+            return []
+
+        # Map predicted boxes to full-frame coordinates first so we only decode masks near detections.
+        ox, oy = roi_offset
+        fboxes = np.empty_like(boxes)
+        fboxes[:, 0] = np.clip((boxes[:, 0] - pad_x) / r + ox, 0, fw)
+        fboxes[:, 1] = np.clip((boxes[:, 1] - pad_y) / r + oy, 0, fh)
+        fboxes[:, 2] = np.clip((boxes[:, 2] - pad_x) / r + ox, 0, fw)
+        fboxes[:, 3] = np.clip((boxes[:, 3] - pad_y) / r + oy, 0, fh)
+
+        if decode_all:
+            need = np.ones(len(boxes), dtype=bool)
+        else:
+            need = np.zeros(len(boxes), dtype=bool)
+            for det in detections:
+                qx0, qy0 = det.corners.min(axis=0)
+                qx1, qy1 = det.corners.max(axis=0)
+                mx, my = 0.35 * (qx1 - qx0) + 12.0, 0.35 * (qy1 - qy0) + 12.0
+                hit = (
+                    (fboxes[:, 2] >= qx0 - mx)
+                    & (fboxes[:, 0] <= qx1 + mx)
+                    & (fboxes[:, 3] >= qy0 - my)
+                    & (fboxes[:, 1] <= qy1 + my)
+                )
+                need |= hit
+
+        candidates: list[SegmentedProduct] = []
+        for i in np.flatnonzero(need):
+            seg = self._decode_one(
+                boxes[i], float(scores[i]), coeffs[i], protos, r, pad_x, pad_y, roi_offset, (fw, fh)
+            )
+            if seg is not None:
+                candidates.append(seg)
+
+        self.last_segments = candidates
+        associate_detections(detections, candidates, (fw, fh), self.params.fallback_to_quad)
+        return candidates
+
