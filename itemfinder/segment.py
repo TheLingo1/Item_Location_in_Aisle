@@ -168,3 +168,107 @@ class ProductSegmenter:
         associate_detections(detections, candidates, (fw, fh), self.params.fallback_to_quad)
         return candidates
 
+    def _infer_raw(
+        self, image_bgr: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, int, int]:
+        h, w = image_bgr.shape[:2]
+        s = self.imgsz
+        r = min(s / h, s / w)
+        nw, nh = max(1, round(w * r)), max(1, round(h * r))
+        pad_x, pad_y = (s - nw) // 2, (s - nh) // 2
+
+        self._canvas.fill(114)
+        resized = image_bgr if (nw == w and nh == h) else cv2.resize(image_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        self._canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
+        blob = cv2.dnn.blobFromImage(self._canvas, 1.0 / 255.0, (s, s), swapRB=True, crop=False)
+        outs = self._session.run(None, {self._input_name: blob})
+
+        pred_out = outs[0] if outs[0].ndim == 3 else outs[1]
+        proto_out = outs[1] if outs[0].ndim == 3 else outs[0]
+        pred = pred_out[0]  # (4 + nc + 32, N)
+        protos = proto_out[0]  # (32, proto_h, proto_w)
+
+        nc = pred.shape[0] - 36
+        scores = pred[4] if nc == 1 else pred[4 : 4 + nc].max(axis=0)
+        keep = scores >= self.params.conf_threshold
+        if not np.any(keep):
+            empty = np.empty((0, 4), np.float32)
+            return empty, np.empty(0, np.float32), np.empty((0, 32), np.float32), protos, r, pad_x, pad_y
+
+        sub = pred[:, keep]
+        sc = scores[keep].astype(np.float32)
+        cx, cy, bw, bh = sub[0], sub[1], sub[2], sub[3]
+        x1 = cx - 0.5 * bw
+        y1 = cy - 0.5 * bh
+        xywh = np.column_stack([x1, y1, bw, bh]).tolist()
+        nms_idx = cv2.dnn.NMSBoxes(xywh, sc.tolist(), self.params.conf_threshold, self.params.iou_threshold)
+        if len(nms_idx) == 0:
+            empty = np.empty((0, 4), np.float32)
+            return empty, np.empty(0, np.float32), np.empty((0, 32), np.float32), protos, r, pad_x, pad_y
+
+        sel = np.asarray(nms_idx, dtype=np.int32).ravel()
+        boxes = np.column_stack([x1[sel], y1[sel], (cx + 0.5 * bw)[sel], (cy + 0.5 * bh)[sel]]).astype(np.float32)
+        coeffs = sub[4 + nc :, sel].T.astype(np.float32)
+        return boxes, sc[sel], coeffs, protos, r, pad_x, pad_y
+
+    def _decode_one(
+        self,
+        lbox: np.ndarray,
+        score: float,
+        coeff: np.ndarray,
+        protos: np.ndarray,
+        r: float,
+        pad_x: int,
+        pad_y: int,
+        roi_offset: tuple[int, int],
+        frame_size: tuple[int, int],
+    ) -> SegmentedProduct | None:
+        fw, fh = frame_size
+        ox, oy = roi_offset
+        fx0 = max(0, int(np.floor((float(lbox[0]) - pad_x) / r)) + ox)
+        fy0 = max(0, int(np.floor((float(lbox[1]) - pad_y) / r)) + oy)
+        fx1 = min(fw, int(np.ceil((float(lbox[2]) - pad_x) / r)) + ox)
+        fy1 = min(fh, int(np.ceil((float(lbox[3]) - pad_y) / r)) + oy)
+        mw, mh = fx1 - fx0, fy1 - fy0
+        if mw < 8 or mh < 8:
+            return None
+
+        ph, pw = protos.shape[1:]
+        sp = pw / float(self.imgsz)
+        px0 = max(0, int(np.floor(float(lbox[0]) * sp)) - 2)
+        py0 = max(0, int(np.floor(float(lbox[1]) * sp)) - 2)
+        px1 = min(pw, int(np.ceil(float(lbox[2]) * sp)) + 2)
+        py1 = min(ph, int(np.ceil(float(lbox[3]) * sp)) + 2)
+        if px1 <= px0 or py1 <= py0:
+            return None
+
+        sub_proto = protos[:, py0:py1, px0:px1]
+        logits = (coeff @ sub_proto.reshape(32, -1)).reshape(py1 - py0, px1 - px0)
+
+        # Bilinearly sample continuous logits at exact frame pixel locations before thresholding (> 0 == sigmoid > 0.5).
+        a = r * sp
+        tx = ((fx0 - ox) * r + pad_x + 0.5) * sp - 0.5 - px0
+        ty = ((fy0 - oy) * r + pad_y + 0.5) * sp - 0.5 - py0
+        m_inv = np.array([[a, 0.0, tx], [0.0, a, ty]], dtype=np.float32)
+        up = cv2.warpAffine(
+            logits, m_inv, (mw, mh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=-10.0
+        )
+        raw_mask = (up > 0.0).astype(np.uint8) * 255
+        if np.count_nonzero(raw_mask) < 48:
+            return None
+
+        # Keep main connected component so neighbouring shelf bleed at box corners is stripped cleanly.
+        n_comp, labels, stats, _ = cv2.connectedComponentsWithStats(raw_mask, connectivity=8)
+        if n_comp > 2:
+            best_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            raw_mask = np.where(labels == best_lbl, np.uint8(255), np.uint8(0))
+
+        ys, xs = np.nonzero(raw_mask)
+        if len(xs) < 32:
+            return None
+        tx0, ty0, tx1, ty1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        tight = raw_mask[ty0:ty1, tx0:tx1]
+        fbox = np.array([fx0 + tx0, fy0 + ty0, fx0 + tx1, fy0 + ty1], dtype=np.float32)
+        return SegmentedProduct(fbox, score, tight, (fx0 + tx0, fy0 + ty0))
+
+
