@@ -272,3 +272,129 @@ class ProductSegmenter:
         return SegmentedProduct(fbox, score, tight, (fx0 + tx0, fy0 + ty0))
 
 
+def associate_detections(
+    detections: list[Detection],
+    segments: list[SegmentedProduct],
+    frame_size: tuple[int, int],
+    fallback_to_quad: bool = True,
+) -> None:
+    """Match each geometric `Detection` to its best segmented shelf product instance in place."""
+    fw, fh = frame_size
+    used: set[int] = set()
+
+    for det in detections:
+        pts = det.corners
+        qx0 = max(0, int(np.floor(pts[:, 0].min())))
+        qy0 = max(0, int(np.floor(pts[:, 1].min())))
+        qx1 = min(fw, int(np.ceil(pts[:, 0].max())))
+        qy1 = min(fh, int(np.ceil(pts[:, 1].max())))
+        qw, qh = qx1 - qx0, qy1 - qy0
+        if qw < 4 or qh < 4:
+            continue
+
+        q_mask = np.zeros((qh, qw), dtype=np.uint8)
+        cv2.fillConvexPoly(q_mask, np.round(pts - np.array([qx0, qy0], np.float32)).astype(np.int32), 255)
+        q_area = float(np.count_nonzero(q_mask))
+        if q_area < 16.0:
+            continue
+        cx, cy = det.center
+
+        best_idx = -1
+        best_score = -1.0
+        for idx, seg in enumerate(segments):
+            if idx in used:
+                continue
+            sx0, sy0 = seg.origin
+            sh, sw = seg.mask.shape
+            sx1, sy1 = sx0 + sw, sy0 + sh
+
+            # Bounding-box overlap precheck.
+            ix0, iy0 = max(qx0, sx0), max(qy0, sy0)
+            ix1, iy1 = min(qx1, sx1), min(qy1, sy1)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+
+            # Guard against picking merged multi-product blobs or tiny price-tag fragments.
+            s_area = float(seg.area)
+            if s_area < 0.25 * q_area or s_area > 3.2 * q_area:
+                continue
+            if sw > 1.80 * qw or sh > 2.35 * qh:
+                continue
+
+            q_sub = q_mask[iy0 - qy0 : iy1 - qy0, ix0 - qx0 : ix1 - qx0]
+            s_sub = seg.mask[iy0 - sy0 : iy1 - sy0, ix0 - sx0 : ix1 - sx0]
+            inter = float(np.count_nonzero(q_sub & s_sub))
+            if inter <= 0.0:
+                continue
+
+            iou = inter / max(q_area + s_area - inter, 1.0)
+            det_cov = inter / q_area
+            seg_cov = inter / s_area
+            if iou < 0.22 and not (det_cov >= 0.55 and seg_cov >= 0.30):
+                continue
+
+            score = (
+                0.55 * iou
+                + 0.35 * det_cov
+                + 0.10 * seg_cov
+                + (0.12 if seg.contains(cx, cy) else 0.0)
+                + 0.04 * seg.score
+            )
+            if score > best_score:
+                best_score, best_idx = score, idx
+
+        if best_idx >= 0:
+            used.add(best_idx)
+            chosen = segments[best_idx]
+            det.mask = chosen.mask
+            det.mask_origin = chosen.origin
+            det.segmented = True
+        elif fallback_to_quad:
+            _apply_quad_fallback(det, frame_size)
+
+
+def _apply_quad_fallback(det: Detection, frame_size: tuple[int, int]) -> None:
+    fw, fh = frame_size
+    pts = det.corners
+    x0 = max(0, int(np.floor(pts[:, 0].min())))
+    y0 = max(0, int(np.floor(pts[:, 1].min())))
+    x1 = min(fw, int(np.ceil(pts[:, 0].max())))
+    y1 = min(fh, int(np.ceil(pts[:, 1].max())))
+    if x1 <= x0 or y1 <= y0:
+        return
+    m = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    cv2.fillConvexPoly(m, np.round(pts - np.array([x0, y0], np.float32)).astype(np.int32), 255)
+    det.mask = m
+    det.mask_origin = (x0, y0)
+    det.segmented = False
+
+
+def warp_detection(det: Detection, H: np.ndarray, frame_size: tuple[int, int], tracked: bool | None = None) -> Detection:
+    """Warp `det.corners` and cropped `det.mask` by full-frame 3x3 homography `H`."""
+    corners = cv2.perspectiveTransform(det.corners.reshape(-1, 1, 2).astype(np.float64), H).reshape(4, 2).astype(np.float32)
+    new_tracked = det.tracked if tracked is None else tracked
+    if det.mask is None:
+        return dataclasses.replace(det, corners=corners, tracked=new_tracked)
+
+    fw, fh = frame_size
+    x0, y0 = det.mask_origin
+    mh, mw = det.mask.shape
+    box_pts = np.float64([[x0, y0], [x0 + mw, y0], [x0 + mw, y0 + mh], [x0, y0 + mh]]).reshape(-1, 1, 2)
+    dst_pts = cv2.perspectiveTransform(box_pts, H).reshape(4, 2)
+    if not np.isfinite(dst_pts).all():
+        return dataclasses.replace(det, corners=corners, tracked=new_tracked, mask=None)
+
+    nx0 = max(0, int(np.floor(dst_pts[:, 0].min())))
+    ny0 = max(0, int(np.floor(dst_pts[:, 1].min())))
+    nx1 = min(fw, int(np.ceil(dst_pts[:, 0].max())))
+    ny1 = min(fh, int(np.ceil(dst_pts[:, 1].max())))
+    nw, nh = nx1 - nx0, ny1 - ny0
+    if nw < 4 or nh < 4 or nw > fw or nh > fh:
+        return dataclasses.replace(det, corners=corners, tracked=new_tracked, mask=None)
+
+    t_src = np.array([[1.0, 0.0, float(x0)], [0.0, 1.0, float(y0)], [0.0, 0.0, 1.0]])
+    t_dst = np.array([[1.0, 0.0, -float(nx0)], [0.0, 1.0, -float(ny0)], [0.0, 0.0, 1.0]])
+    m_local = t_dst @ H @ t_src
+    warped = cv2.warpPerspective(det.mask, m_local, (nw, nh), flags=cv2.INTER_LINEAR)
+    mask_bin = np.where(warped >= 127, np.uint8(255), np.uint8(0))
+    return dataclasses.replace(det, corners=corners, tracked=new_tracked, mask=mask_bin, mask_origin=(nx0, ny0))
