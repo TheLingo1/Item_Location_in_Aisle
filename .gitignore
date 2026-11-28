@@ -6,6 +6,13 @@ __pycache__/
 # OS metadata
 .DS_Store
 
-# Local data
+# Downloaded models, datasets, and generated outputs
+models/
 products/
 test_videos/
+out/
+benchmark/out/
+benchmark/results.json
+seg_dataset/
+runs/
+weights/
